@@ -112,6 +112,7 @@ const compose = [
 	`      - ./recordings:/app/recordings`,
 	`    environment:`,
 	`      - TZ=Europe/Berlin`,
+	`      - TULIPROX_HOME=/app`,
 	`    ports:`,
 	`      - "25830:8901"`,
 	`    restart: unless-stopped`,
@@ -119,7 +120,36 @@ const compose = [
 ].join("\n");
 writeFileSync(join(DEPLOY, "docker-compose.pens.yml"), compose);
 
+// Develop oracle (host process, deploy-dev/): same inputs, develop shapes —
+// share_live_streams as {hls, mpeg_ts} map, api-proxy + soft_connections: 0.
+// Stable 3.3.0 rejects both (map -> 'expected string scalar'; soft_connections
+// -> unknown field), hence the split. 2026-12-14.
+const DEVCONF = join(TULI, "deploy-dev", "config");
+mkdirSync(DEVCONF, { recursive: true });
+mkdirSync(join(TULI, "deploy-dev", "data"), { recursive: true });
+mkdirSync(join(TULI, "deploy-dev", "backup"), { recursive: true });
+mkdirSync(join(TULI, "deploy-dev", "recordings"), { recursive: true });
+for (const f of ["config.yml", "plans.yml", "mapping.yml"]) {
+	const src = join(TULI, "config", f);
+	if (existsSync(src) && !existsSync(join(DEVCONF, f))) copyFileSync(src, join(DEVCONF, f));
+}
+const devCfgPath = join(DEVCONF, "config.yml");
+if (existsSync(devCfgPath)) {
+	const t = readFileSync(devCfgPath, "utf8").replace(/port: \d+/, "port: 25832");
+	writeFileSync(devCfgPath, t);
+}
+const devSourceYml = sourceYml.replace(
+	"          share_live_streams: true\n",
+	"          share_live_streams:\n            hls: true\n            mpeg_ts: true\n",
+);
+writeFileSync(join(DEVCONF, "source.yml"), devSourceYml);
+writeFileSync(join(DEVCONF, "api-proxy.yml"), `${apiProxy}    soft_connections: 0\n`);
+console.log(`WROTE deploy-dev/config (develop shapes, port 25832)`);
 const gi = join(TULI, ".gitignore");
 const cur = existsSync(gi) ? readFileSync(gi, "utf8") : "";
-if (!cur.includes("deploy/")) writeFileSync(gi, `${cur}\n# pens deploy (generated config holds panel credentials)\ndeploy/\n`);
+let giNew = cur;
+if (giNew && !giNew.endsWith("\n")) giNew += "\n";
+if (!giNew.includes("\ndeploy/\n")) giNew += "# pens deploy (generated config holds panel credentials)\ndeploy/\n";
+if (!giNew.includes("\ndeploy-dev/\n")) giNew += "deploy-dev/\n";
+if (giNew !== cur) writeFileSync(gi, giNew);
 console.log(`WROTE source.yml (${names.length} inputs), compose, gitignore patched`);
