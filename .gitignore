@@ -91,3 +91,6 @@ GOAL.md
 /testkit-report/
 
 plugins/packages/
+
+# pens deploy (generated config holds panel credentials)
+deploy/
