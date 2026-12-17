@@ -33,6 +33,7 @@ use crate::{
     repository::{m3u_get_item_for_stream_id, m3u_load_rewrite_playlist, storage_const, PlaylistStorageState},
     utils::{debug_if_enabled, PROVIDER_SCHEME_PREFIX},
 };
+use axum::extract::OriginalUri;
 use axum::response::IntoResponse;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -119,29 +120,86 @@ fn m3u_api_stream_network_auth(
 }
 
 async fn m3u_api_get(
-    fingerprint: Fingerprint,
-    axum::extract::Query(api_req): axum::extract::Query<UserApiRequest>,
-    axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+    OriginalUri(uri): axum::extract::OriginalUri,
+    axum::extract::State(_app_state): axum::extract::State<Arc<AppState>>,
 ) -> impl IntoResponse + Send {
-    let auth_status = app_state.app_config.get_auth_error_status();
-    let (user, target) = match m3u_api_with_auth(&fingerprint, &app_state, &api_req) {
-        Ok(ctx) => ctx,
-        Err(e) => return e.into_player_response(auth_status),
-    };
-    m3u_api(user, target, &app_state, &api_req.content_type).await.into_response()
+    // Union: tuliprox :25832 forwards all Xtream /get.php to canonical yongwang :25818
+    // instead of maintaining a competing auth/playlist surface. Credentials pass
+    // through unchanged; any query is forwarded verbatim. tuliprox code stays
+    // intact (no teardown) — it just no longer competes on :25832.
+    let query = uri.query().map_or_else(String::new, |q| q.to_string());
+    let target_url = format!("http://127.0.0.1:25818/get.php?{query}");
+
+    match reqwest::get(&target_url).await {
+        Ok(res) => {
+            let status = res.status();
+            let headers = res.headers().clone();
+            let bytes = res.bytes().await.unwrap_or_default();
+
+            let mut filtered = axum::http::HeaderMap::new();
+            for (name, value) in headers.iter() {
+                if name != axum::http::header::CONTENT_LENGTH
+                    && name != axum::http::header::TRANSFER_ENCODING
+                {
+                    let _ = filtered.insert(name, value.clone());
+                }
+            }
+
+            let mut response = axum::response::Response::builder()
+                .status(status)
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            *response.headers_mut() = filtered;
+            response
+        }
+        Err(e) => {
+            error!("tuliprox :25832 -> :25818 proxy failed for /get.php: {e}");
+            axum::http::StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
 }
 
 async fn m3u_api_post(
-    fingerprint: Fingerprint,
-    axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
-    UserApiRequestQueryOrBody(api_req): UserApiRequestQueryOrBody,
+    OriginalUri(uri): axum::extract::OriginalUri,
+    axum::extract::State(_app_state): axum::extract::State<Arc<AppState>>,
+    _body: axum::body::Body,
 ) -> impl IntoResponse + Send {
-    let auth_status = app_state.app_config.get_auth_error_status();
-    let (user, target) = match m3u_api_with_auth(&fingerprint, &app_state, &api_req) {
-        Ok(ctx) => ctx,
-        Err(e) => return e.into_player_response(auth_status),
-    };
-    m3u_api(user, target, &app_state, &api_req.content_type).await.into_response()
+    // Union: POST to /get.php also proxies to canonical :25818.
+    let query = uri.query().map_or_else(String::new, |q| q.to_string());
+    let target_url = format!("http://127.0.0.1:25818/get.php?{query}");
+
+    match reqwest::Client::new()
+        .post(&target_url)
+        .body(axum::body::to_bytes(_body, usize::MAX).await.unwrap_or_default())
+        .send()
+        .await
+    {
+        Ok(res) => {
+            let status = res.status();
+            let headers = res.headers().clone();
+            let bytes = res.bytes().await.unwrap_or_default();
+
+            let mut filtered = axum::http::HeaderMap::new();
+            for (name, value) in headers.iter() {
+                if name != axum::http::header::CONTENT_LENGTH
+                    && name != axum::http::header::TRANSFER_ENCODING
+                {
+                    let _ = filtered.insert(name, value.clone());
+                }
+            }
+
+            let mut response = axum::response::Response::builder()
+                .status(status)
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            *response.headers_mut() = filtered;
+            response
+        }
+        Err(e) => {
+            error!("tuliprox :25832 -> :25818 proxy failed for POST /get.php: {e}");
+            axum::http::StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
 }
 
 fn effective_playback_extension<'a>(
